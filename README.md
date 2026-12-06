@@ -1,50 +1,47 @@
-# Kubernetes End-to-End Deployment on AWS EKS
+# aws-eks-kubernetes-project
 
-> Containerized application deployed on AWS Elastic Kubernetes Service with ALB-based external traffic routing, namespace isolation, and rolling update strategy.
-
----
+Kubernetes manifests and notes for deploying a containerized portfolio app on AWS EKS behind an AWS Application Load Balancer (ALB) Ingress.
 
 ## Overview
 
-This project covers a full Kubernetes deployment lifecycle on AWS EKS — from cluster provisioning and IAM configuration to exposing a containerized application via an AWS Application Load Balancer. The focus was on understanding how Kubernetes primitives (Deployment, Service, Ingress) map to real AWS infrastructure, and working through the operational gaps that don't show up in tutorials.
-
----
-
-## Tech Stack
-
-| Component | Detail |
-|-----------|--------|
-| Cloud | AWS (EKS, ALB, IAM, EC2 Node Groups) |
-| Kubernetes | Amazon EKS — managed control plane |
-| Ingress Controller | AWS Load Balancer Controller (ALB) |
-| Containerization | Docker |
-| K8s Resources | Deployment, Service (ClusterIP), Ingress |
-| CLI Tools | kubectl, eksctl, aws cli, helm |
-
----
+- **Status:** manifests + documented provisioning steps (cluster provisioning is manual via `eksctl`/`aws`/`helm`; no CI/CD in this repo).
+- **App image:** `irfanjat/portfolio:latest` (port 80).
+- **Deployable manifests:** `app.yaml` (Deployment + Service + Ingress) and `ingressclass.yaml` (ALB IngressClass). `broken-app.yaml` is an intentionally minimal sample for troubleshooting/scheduling demos, not the main app.
 
 ## Architecture
 
-Traffic flows from the internet through an AWS ALB, which the Load Balancer Controller provisions automatically based on Ingress annotations. The ALB forwards requests to the Kubernetes Service, which load-balances across healthy pods managed by the Deployment controller.
-
+```mermaid
+flowchart LR
+  Internet((Internet)) --> ALB[AWS ALB\nprovisioned by AWS Load Balancer Controller]
+  subgraph EKS[EKS cluster]
+    Ingress[Ingress: portfolio\nalb, internet-facing, target-type: ip] --> Svc[Service: portfolio\nClusterIP :80]
+    Svc --> P1[Pod: portfolio]
+    Svc --> P2[Pod: portfolio]
+    P1 --> C1[Container\nirfanjat/portfolio:latest :80]
+    P2 --> C2[Container\nirfanjat/portfolio:latest :80]
+  end
+  ALB --> Ingress
 ```
-Internet → AWS ALB → Kubernetes Ingress → Service (ClusterIP) → Pods → Docker Container
+
+## Repository contents
+
+```text
+.
+├── app.yaml            # Deployment (2 replicas) + Service + Ingress (main app)
+├── ingressclass.yaml   # ALB IngressClass
+├── broken-app.yaml     # Optional broken/scheduling sample (not used by main deploy)
+└── images/             # Reference screenshots
 ```
 
-### Key Design Decisions
+## Prerequisites
 
-- **ClusterIP over NodePort** — ALB controller routes directly to pod IPs via IP target mode, avoiding extra hops through node ports
-- **Namespace isolation** — workloads separated by environment to scope RBAC and resource quotas
-- **Rolling update strategy** — configured on the Deployment to avoid downtime during redeployment
-- **Liveness and readiness probes** — defined per container so the ALB only routes to healthy pods
+- AWS account and IAM permissions for EKS/EC2/ELB/IAM
+- `aws`, `eksctl`, `kubectl`, and `helm` installed
+- An EKS cluster with worker nodes and the AWS Load Balancer Controller installed
 
----
+## Cluster / controller setup (example)
 
-## Cluster Provisioning
-
-### 1. Create EKS Cluster
-
-Cluster created with `eksctl` using a managed node group of 2 x t3.medium workers in us-east-1:
+Create a cluster (example values; adjust for your account/region):
 
 ```bash
 eksctl create cluster \
@@ -53,23 +50,15 @@ eksctl create cluster \
   --nodegroup-name standard-workers \
   --node-type t3.medium \
   --nodes 2
-```
 
-Configure local kubectl context:
-
-```bash
 aws eks update-kubeconfig --name my-cluster --region us-east-1
 ```
 
-### 2. Install AWS Load Balancer Controller
-
-The ALB controller requires an IAM OIDC provider and a service account with an IAM role before Helm installation:
+Install AWS Load Balancer Controller (requires OIDC provider + IAM policy/role). See AWS docs for the current IAM policy:
 
 ```bash
-# Associate OIDC provider with cluster
 eksctl utils associate-iam-oidc-provider --cluster my-cluster --approve
 
-# Create IAM service account
 eksctl create iamserviceaccount \
   --cluster my-cluster \
   --namespace kube-system \
@@ -77,7 +66,7 @@ eksctl create iamserviceaccount \
   --attach-policy-arn arn:aws:iam::<ACCOUNT_ID>:policy/AWSLoadBalancerControllerIAMPolicy \
   --approve
 
-# Install via Helm
+helm repo add eks https://aws.github.io/eks-charts
 helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
   -n kube-system \
   --set clusterName=my-cluster \
@@ -85,88 +74,33 @@ helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
   --set serviceAccount.name=aws-load-balancer-controller
 ```
 
----
-
-## Application Deployment
-
-### Deployment
-
-Manages desired pod state with 2 replicas, rolling update strategy, and health probes:
+## Deploy the app
 
 ```bash
-kubectl apply -f deployment.yaml
+kubectl apply -f ingressclass.yaml
+kubectl apply -f app.yaml
+
+kubectl get pods -l app=portfolio
+kubectl get svc portfolio
+kubectl get ingress portfolio
 ```
 
-Key config:
-
-- `replicas: 2` — two pods for redundancy
-- `strategy: RollingUpdate` — `maxUnavailable: 0`, `maxSurge: 1` ensures zero-downtime deploys
-- `readinessProbe` — HTTP GET on `/health`, 3s delay, 5s period; pod only receives traffic when ready
-- `livenessProbe` — same endpoint, 10s initial delay; restarts container if it becomes unresponsive
-
-### Service
-
-ClusterIP Service provides a stable internal endpoint. The ALB controller uses pod IPs directly (`ip` target type), so ClusterIP is sufficient — no NodePort needed:
+Get the ALB address once provisioned:
 
 ```bash
-kubectl apply -f service.yaml
+kubectl get ingress portfolio -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
 ```
 
-### Ingress
+## Verification
 
-Ingress resource with ALB annotations triggers the controller to provision an internet-facing ALB in the correct subnets:
+- Static (no cluster): `python3 -c "import yaml,glob; [list(yaml.safe_load_all(open(f))) for f in ['app.yaml','ingressclass.yaml','broken-app.yaml']]; print('ok')"`
+- On cluster: `kubectl rollout status deployment/portfolio` and `curl http://<alb-hostname>/`.
+- Optional sample only: `kubectl apply -f broken-app.yaml` (busybox sleep container; not the portfolio app).
 
-```bash
-kubectl apply -f ingress.yaml
-```
+## Notes / limitations
 
-Critical annotations:
-
-- `kubernetes.io/ingress.class: alb` — tells the controller to handle this resource
-- `alb.ingress.kubernetes.io/scheme: internet-facing` — provisions a public ALB
-- `alb.ingress.kubernetes.io/target-type: ip` — routes to pod IPs, not node ports
-
----
-
-## Verifying the Deployment
-
-```bash
-# Check pods are Running and Ready
-kubectl get pods -n <namespace>
-
-# Confirm service endpoint
-kubectl get svc -n <namespace>
-
-# Get ALB DNS name from Ingress
-kubectl get ingress -n <namespace>
-
-# Describe ingress for event log and ALB provisioning status
-kubectl describe ingress <ingress-name> -n <namespace>
-```
-
----
-
-## Issues Encountered & Fixed
-
-| Issue | Root Cause & Fix |
-|-------|-----------------|
-| ALB not provisioning | Controller pod was not running — OIDC association was missing. Fixed by re-running `eksctl utils associate-iam-oidc-provider` before Helm install. |
-| Pods stuck in Pending | Node group didn't have enough capacity for the requested CPU. Lowered resource requests in Deployment spec. |
-| Readiness probe failing | App was taking ~8s to start but probe delay was set to 3s. Increased `initialDelaySeconds` to 10. |
-| Ingress address blank | Subnets weren't tagged with `kubernetes.io/role/elb=1`. Added tags and ALB provisioned within 2 minutes. |
-
----
-
-## Planned Improvements
-
-- [ ] Add Horizontal Pod Autoscaler (HPA) based on CPU utilization
-- [ ] Configure SSL/TLS termination at the ALB using AWS Certificate Manager
-- [ ] Set up Prometheus + Grafana for pod-level metrics and alerting
-- [ ] Replace manual `kubectl apply` with a GitHub Actions CI/CD pipeline
-- [ ] Explore Helm chart templating to parameterize environment-specific values
-
----
-
-## Author
-
-**Irfan Ali** · [github.com/irfanjat](https://github.com/irfanjat) · [linkedin.com/in/irfanjat](https://linkedin.com/in/irfanjat)
+- **Costs:** EKS, nodes, and ALB incur AWS charges; delete the cluster/resources when done.
+- **Ingress/ALB prerequisites:** subnets must be tagged correctly for ALB discovery and the controller must be running; otherwise the Ingress address will stay empty.
+- **Security:** the example Ingress is HTTP-only (no TLS/ACM). Add TLS and restrict access for production use.
+- **Images:** manifests reference a public Docker Hub image; no registry credentials are included.
+- `broken-app.yaml` is kept intentionally as a separate troubleshooting sample.
